@@ -1,13 +1,13 @@
 "use client";
 
-// LLM 重试配置的共用件：五层重试各自的「次数 + 间隔」。
+// Shared parts for LLM retry configuration: the "number of times + interval" for each of the five levels of retries.
 //
-// 五层从内到外：建连(SDK) → 空响应(SDK) → 同 provider 安全窗口 → 轮询熔断 → 意图重跑。
-// 前三层跟着端点走，所以每个模型配置都能覆盖全局默认；后两层是进程级的，只有全局一份。
+// Five layers from inside to outside: connection establishment (SDK) → empty response (SDK) → same provider security window → polling circuit breaker → intention to rerun.
+// The first three layers follow the endpoints, so each model configuration can override the global default; the last two layers are process-level and only have a global copy.
 //
-// 所有输入都遵循同一套「留空 = 不配置」语义，与后端 db.RetryRule 一致：
-//   次数   空/0 = 用内置默认 | -1 = 关闭这层重试 | >0 = 用这个次数
-//   间隔   空/0 = 用这层原本的指数退避 | >0 = 改用这个固定毫秒间隔
+// All inputs follow the same set of "leave blank = not configured" semantics, consistent with the backend db.RetryRule:
+//   Number of times Null/0 = Use the built-in default | -1 = Turn off this layer and try again | >0 = Use this number of times
+//   Interval empty/0 = use this layer's original exponential backoff | >0 = use this fixed millisecond interval instead
 
 import * as React from "react";
 
@@ -34,89 +34,89 @@ const ZERO_POLICY: LLMRetryPolicy = {
 
 type LayerMeta = {
   title: string;
-  /** 这层重试发生在哪、由谁执行 */
+  /** Where does this layer of retry occur and who performs it? */
   where: string;
-  /** 什么样的错误会走到这层——具体到状态码，别让人猜 */
+  /** What kind of error will reach this level - specific to the status code, don't let anyone guess */
   trigger: string;
-  /** 长得像但【不】走这层的错误，省得填了没反应还以为是 bug */
+  /** It looks similar but does not go to this level, so as not to think it is a bug if there is no response after filling in the form. */
   skips?: string;
   desc: string;
   attemptsLabel: string;
-  /** 次数留空时的默认值，用于占位符 */
+  /** The default value when the number of times is left blank, used as a placeholder */
   defAttempts: number;
-  /** 间隔留空时的默认策略，用于占位符 */
+  /** Default policy when interval is left empty, used for placeholders */
   defInterval: string;
-  /** 次数填 -1 的含义 */
+  /** The meaning of filling in -1 for times */
   offHint: string;
 };
 
 export const RETRY_LAYERS = {
   connect: {
-    title: "建连重试",
-    where: "SDK · 拿到 200 之前",
+    title: "Retry establishing connection",
+    where: "SDK · Before getting 200",
     trigger:
-      "连不上或还没拿到 200：连接重置 / 读写超时 / DNS 失败等网络层错误，以及 HTTP 408、429、500、502、503、504。",
-    skips: "其余状态码（400 / 401 / 403 / 404 / 413 / 422 等）都是确定性拒绝，重发也一样失败，直接上抛。",
-    desc: "原样重发同一个请求。流一旦开始（已经拿到 200），中途断开就不归这层管了。",
-    attemptsLabel: "重试次数",
+      "Unable to connect or not get 200: connection reset/read/write timeout/DNS failure and other network layer errors, as well as HTTP 408, 429, 500, 502, 503, 504.",
+    skips: "The rest of the status codes (400 / 401 / 403 / 404 / 413 / 422, etc.) are deterministic rejections, and the resend will also fail and will be thrown directly.",
+    desc: "Resend the same request unchanged. Once the flow starts (200 has been obtained), if it is disconnected in the middle, it will not belong to this layer of management.",
+    attemptsLabel: "Number of retries",
     defAttempts: 3,
-    defInterval: "0.5s→1s→2s 指数（封顶 8s）",
-    offHint: "-1 = 一次都不重试，失败立刻上抛",
+    defInterval: "0.5s→1s→2s index (capped at 8s)",
+    offHint: "-1 = Don't retry once, throw up immediately if failed",
   },
   empty: {
-    title: "空响应重试",
-    where: "SDK · 仅 openai 格式",
+    title: "Retry with empty response",
+    where: "SDK · openai format only",
     trigger:
-      "HTTP 200、finish_reason 是正常 stop，但整条响应一个内容块都没有——网关空帧、思考字段丢帧、采样打嗝都会长这样。",
-    skips: "因 max_tokens 截断而没有内容的不算（那要靠调高输出上限解决，重发只会再撞一次）。",
-    desc: "重发整个 prompt，所以在长上下文上比较贵，次数不宜给大。",
-    attemptsLabel: "重试次数",
+      "HTTP 200 and finish_reason are normal stops, but the entire response does not contain a single content block - the gateway empty frame, thought field frame loss, and sampling hiccup will all look like this.",
+    skips: "Those with no content due to max_tokens truncation will not be counted (this needs to be solved by raising the output upper limit, and resending will only cause another collision).",
+    desc: "Resend the entire prompt, so it is more expensive in long contexts, and the number of times should not be large.",
+    attemptsLabel: "Number of retries",
     defAttempts: 2,
-    defInterval: "0.5s→1s→2s 指数（封顶 8s）",
-    offHint: "-1 = 空响应直接原样交出",
+    defInterval: "0.5s→1s→2s index (capped at 8s)",
+    offHint: "-1 = Empty response is handed over directly as is",
   },
   stream: {
-    title: "同 provider 安全窗口重试",
-    where: "本项目 · 未交付输出前",
+    title: "Retry with provider security window",
+    where: "This project · Before delivery and output",
     trigger:
-      "流已经建立（拿到 200）之后才出问题：连接中途断开、供应商 overloaded、流内的 429 / 5xx 错误事件——且一个 token 都还没交给调用方。",
+      "The problem occurred after the stream was already established (got 200): connection dropped midway, provider overloaded, 429/5xx error events within the stream - and not a single token was handed over to the caller.",
     skips:
-      "额度耗尽（402 / insufficient_quota，交给轮询换配置）、上下文过长（413 / context length，交给压缩）、400 / 401 / 403 / 404 / 422 确定性拒绝，都不重试。",
-    desc: "在同一个配置上重放同一个请求。因为还没交付任何输出，重放不会重复模型输出或工具执行。",
-    attemptsLabel: "重试次数",
+      "Quota exhausted (402 / insufficient_quota, handed over to polling for configuration), context too long (413 / context length, handed over to compression), 400 / 401 / 403 / 404 / 422 deterministic rejection, no retry.",
+    desc: "Replay the same request on the same configuration. Replay does not repeat model output or tool execution because no output has been delivered yet.",
+    attemptsLabel: "Number of retries",
     defAttempts: 2,
-    defInterval: "0.5s→1s 指数（封顶 4s）",
-    offHint: "-1 = 断流直接交给外层的意图重跑",
+    defInterval: "0.5s→1s index (capped at 4s)",
+    offHint: "-1 = Cut off the flow and hand it over directly to the outer layer for re-run.",
   },
   breaker: {
-    title: "轮询熔断",
-    where: "本项目 · 进程级，全局一份",
+    title: "Polling circuit breaker",
+    where: "This project · Process level, global copy",
     trigger:
-      "瞬时失败（429、5xx、网络错误）连续累计到阈值时熔断；余额不足（402）、密钥失效（401 / 403）、模型不存在（404）这类确定性失败不看阈值，第一次就熔断。",
-    skips: "成功一次即清零，所以偶尔抽风的配置不会被慢慢攒到熔断。",
-    desc: "熔断后进入冷却，冷却期内轮询直接跳过这个配置。状态落库，重启不丢。",
-    attemptsLabel: "连续失败几次熔断",
+      "Transient failures (429, 5xx, network errors) will be blown when they continuously accumulate to the threshold; deterministic failures such as insufficient balance (402), key invalidation (401/403), and model does not exist (404) do not look at the threshold and will be blown the first time.",
+    skips: "It will be cleared once it is successful, so the configuration that occasionally has a draft will not be slowly accumulated until it fuses.",
+    desc: "After the fuse is blown, it will enter cooling. During the cooling period, polling will directly skip this configuration. The status is dropped into the library and will not be lost after restarting.",
+    attemptsLabel: "Failed several times in a row",
     defAttempts: 3,
-    defInterval: "1min→5min→30min 梯度",
-    offHint: "-1 = 瞬时失败永不熔断（确定性失败仍然熔断）",
+    defInterval: "1min→5min→30min gradient",
+    offHint: "-1 = Never blow out on instantaneous failure (still blow out on deterministic failure)",
   },
   intent: {
-    title: "意图重跑",
-    where: "本项目 · 进程级，全局一份",
+    title: "Intention to run again",
+    where: "This project · Process level, global copy",
     trigger:
-      "前面几层都没兜住：worker 以 model_error 收场——内层重试全部用尽，或者流已经开始交付输出后才断掉（那时重放不安全，只能整条重来）。",
-    skips: "额度耗尽已经由轮询换配置处理，不在这里重跑；任务被暂停 / 终止 / 进入收尾时立即让位，不占用退避时间。",
-    desc: "整条意图从头再跑一遍。它是最外层，一次重跑意味着里面几层的次数会再乘一遍。",
-    attemptsLabel: "重跑次数",
+      "The previous layers are not caught: the worker ends up with model_error - all inner layer retries are exhausted, or the stream is interrupted after it has started delivering output (replay is not safe at that time, and the entire stream can only be restarted).",
+    skips: "The quota exhaustion has been handled by polling and configuration change, and will not be re-run here; the task will give way immediately when it is suspended/terminated/enters the end, and does not take up the back-off time.",
+    desc: "Run the entire intention from the beginning again. It is the outermost layer. A rerun means that the times of the inner layers will be multiplied again.",
+    attemptsLabel: "Number of reruns",
     defAttempts: 2,
-    defInterval: "固定 3s",
-    offHint: "-1 = 不重跑，该意图直接判为 blocked",
+    defInterval: "Fixed 3s",
+    offHint: "-1 = No rerun, the intention is directly judged as blocked",
   },
 } satisfies Record<string, LayerMeta>;
 
 type LayerKey = keyof typeof RETRY_LAYERS;
 
-/** 毫秒的人话，只用于在输入框旁边回显，免得数零。 */
+/** The human words in milliseconds are only used to echo next to the input box to avoid counting zeros. */
 function humanMs(ms: number) {
   if (!Number.isFinite(ms) || ms <= 0) return "";
   if (ms < 1000) return `${ms}ms`;
@@ -124,7 +124,7 @@ function humanMs(ms: number) {
   return `${Number((ms / 60_000).toFixed(2))}min`;
 }
 
-/** 受控数字输入：空串 ↔ 0，中间态（"-"、"1e"）原样留在本地，不打扰父级。 */
+/** Controlled digital input: empty string ↔ 0, intermediate states ("-", "1e") remain local as they are, without disturbing the parent. */
 function NumField({
   id,
   value,
@@ -139,8 +139,8 @@ function NumField({
   min: number;
 }) {
   const [text, setText] = React.useState(value === 0 ? "" : String(value));
-  // 父级换了一整套值（读取到策略、切换配置）时跟上；自己敲字时不会走到这里，
-  // 因为那时 value 已经等于本地文本 parse 后的结果。
+  // It will keep up when the parent changes a complete set of values (reading policies, switching configurations); it will not go here when typing by yourself.
+  // Because at that time value is already equal to the result of local text parse.
   React.useEffect(() => {
     const incoming = value === 0 ? "" : String(value);
     setText((cur) => (Number(cur || 0) === value ? cur : incoming));
@@ -162,7 +162,7 @@ function NumField({
   );
 }
 
-/** 一层重试的两个旋钮。idPrefix 用来在同一页出现多次时保住 label 的 htmlFor。 */
+/** One layer of two knobs to retry. idPrefix is ​​used to preserve the label's htmlFor when the same page appears multiple times. */
 export function RetryRuleFields({
   layer,
   idPrefix,
@@ -174,7 +174,7 @@ export function RetryRuleFields({
   idPrefix: string;
   value: LLMRetryRule;
   onChange: (r: LLMRetryRule) => void;
-  /** true = 配置抽屉里的紧凑版：省掉展开说明，只留「什么错误会走到这层」这一句 */
+  /** true = compact version of the configuration drawer: omit the expansion description, leaving only the sentence "What error will reach this level" */
   compact?: boolean;
 }) {
   const meta = RETRY_LAYERS[layer];
@@ -186,13 +186,13 @@ export function RetryRuleFields({
           <Label className="text-sm">{meta.title}</Label>
           <span className="text-muted-foreground text-xs">{meta.where}</span>
         </div>
-        {/* 哪些错误会走到这层，具体到状态码——填了旋钮却看不到效果，多半是错误压根不落在这层。 */}
+        {/* Which errors will reach this level, specifically the status code - if you fill in the knob but can't see the effect, it's probably because the error doesn't fall on this level at all. */}
         <p className="text-muted-foreground text-xs">
-          <span className="font-medium text-foreground">触发</span>：{meta.trigger}
+          <span className="font-medium text-foreground">trigger</span>：{meta.trigger}
         </p>
         {!compact && meta.skips && (
           <p className="text-muted-foreground text-xs">
-            <span className="font-medium text-foreground">不走这层</span>：{meta.skips}
+            <span className="font-medium text-foreground">Don't take this floor</span>：{meta.skips}
           </p>
         )}
         {!compact && <p className="text-muted-foreground text-xs">{meta.desc}</p>}
@@ -206,30 +206,30 @@ export function RetryRuleFields({
             id={`${idPrefix}-${layer}-n`}
             min={-1}
             value={value.attempts}
-            placeholder={`默认 ${meta.defAttempts}`}
+            placeholder={`Default ${meta.defAttempts}`}
             onChange={(n) => onChange({ ...value, attempts: n })}
           />
         </div>
         <div className="flex items-center gap-2">
           <Label htmlFor={`${idPrefix}-${layer}-ms`} className="text-muted-foreground text-xs">
-            间隔 ms
+            Interval ms
           </Label>
           <NumField
             id={`${idPrefix}-${layer}-ms`}
             min={0}
             value={value.interval_ms}
-            placeholder="默认退避"
+            placeholder="Default backoff"
             onChange={(n) => onChange({ ...value, interval_ms: n })}
           />
-          <span className="text-muted-foreground text-xs">{human ? `固定 ${human}` : meta.defInterval}</span>
+          <span className="text-muted-foreground text-xs">{human ? `Fixed ${human}` : meta.defInterval}</span>
         </div>
       </div>
-      {!compact && <p className="text-muted-foreground text-xs">留空 = 用默认；{meta.offHint}。</p>}
+      {!compact && <p className="text-muted-foreground text-xs">Leave blank = use default;{meta.offHint}。</p>}
     </div>
   );
 }
 
-/** 模型配置抽屉里的三层覆盖（跟着端点走的那三层）。 */
+/** The three layers of coverage in the model configuration drawer (the three layers that follow the endpoints). */
 export function ProfileRetryFields({
   value,
   onChange,
@@ -240,10 +240,10 @@ export function ProfileRetryFields({
   return (
     <div className="grid gap-3 rounded-lg border p-3">
       <div className="grid gap-0.5">
-        <Label className="text-sm">重试覆盖</Label>
+        <Label className="text-sm">Retry coverage</Label>
         <p className="text-muted-foreground text-xs">
-          只对这个配置生效，覆盖「重试与退避」里的全局默认。每格留空 = 跟随全局；次数填 -1 = 关掉这层重试；
-          间隔填了就用固定间隔取代指数退避。熔断与意图重跑是进程级的，只能在全局那页调。
+          Only takes effect for this configuration, overriding the global default in "Retry and Backoff". Leave each box blank = follow the overall situation; fill in -1 = turn off this layer and try again;
+          Once the interval is filled, the exponential backoff is replaced by a fixed interval. Circuit breakers and intent reruns are at the process level and can only be adjusted on the global page.
         </p>
       </div>
       {(["connect", "empty", "stream"] as const).map((k) => (
@@ -261,7 +261,7 @@ export function ProfileRetryFields({
   );
 }
 
-/** 「重试与退避」tab：五层的全局默认值。 */
+/** "Retry and Backoff" tab: Global default value for layer five. */
 export function RetryPolicyPanel() {
   const [policy, setPolicy] = React.useState<LLMRetryPolicy>(ZERO_POLICY);
   const [loading, setLoading] = React.useState(true);
@@ -273,7 +273,7 @@ export function RetryPolicyPanel() {
       const p = await api.llmRetryPolicy();
       setPolicy({ ...ZERO_POLICY, ...p });
     } catch (e) {
-      toast.error(`读取重试策略失败：${(e as Error).message}`);
+      toast.error(`Read retry policy failed:${(e as Error).message}`);
     } finally {
       setLoading(false);
     }
@@ -287,12 +287,12 @@ export function RetryPolicyPanel() {
     if (saving) return;
     setSaving(true);
     try {
-      // 后端会把越界值夹回区间并回传，直接用回传值刷新，所见即所存。
+      // The backend will clamp the out-of-bounds value back into the range and return it, directly refreshing it with the returned value. What you see is what you save.
       const saved = await api.saveLLMRetryPolicy(policy);
       setPolicy({ ...ZERO_POLICY, ...saved });
-      toast.success("已保存，即时生效（正在跑的这一轮调用仍用旧参数）");
+      toast.success("Saved, effective immediately (the current round of calls still uses the old parameters)");
     } catch (e) {
-      toast.error(`保存失败：${(e as Error).message}`);
+      toast.error(`Save failed:${(e as Error).message}`);
     } finally {
       setSaving(false);
     }
@@ -303,7 +303,7 @@ export function RetryPolicyPanel() {
   if (loading) {
     return (
       <div className="flex items-center gap-2 rounded-lg border border-dashed p-10 text-muted-foreground text-sm">
-        <Loader2Icon className="size-4 animate-spin" /> 读取重试策略…
+        <Loader2Icon className="size-4 animate-spin" /> Read retry strategy…
       </div>
     );
   }
@@ -311,12 +311,12 @@ export function RetryPolicyPanel() {
   return (
     <div className="grid gap-4">
       <div className="rounded-lg border bg-muted/30 p-3 text-muted-foreground text-xs leading-relaxed">
-        一次模型调用的失败会依次经过五层重试，由内到外：
-        <span className="text-foreground"> 建连 → 空响应 → 同 provider 安全窗口 → 轮询熔断 → 意图重跑</span>
-        。内层用尽才轮到外层，所以次数是
-        <span className="text-foreground">相乘</span>
-        的——把每层都拉满，一次抖动能烧掉几十次请求。
-        全部留空即当前默认值，与没有这页时的行为完全一致。前三层可以在每个模型配置里单独覆盖。
+        A failure in a model call will go through five layers of retries in sequence, from inside to outside:
+        <span className="text-foreground"> Establish connection → Empty response → Same as provider security window → Polling circuit breaker → Intent to rerun</span>
+        . When the inner layer is exhausted, it is the turn of the outer layer, so the number of times is
+        <span className="text-foreground">Multiply</span>
+        ——If each layer is filled up, dozens of requests can be burned in one jitter.
+        Leaving everything blank is the current default value, which is exactly the same as the behavior without this page. The first three layers can be overridden individually in each model configuration.
       </div>
 
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -328,10 +328,10 @@ export function RetryPolicyPanel() {
       <div className="flex gap-2">
         <Button onClick={save} disabled={saving}>
           {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
-          保存
+          save
         </Button>
         <Button variant="outline" onClick={() => setPolicy(ZERO_POLICY)} disabled={saving}>
-          全部恢复默认
+          Restore all to default
         </Button>
       </div>
     </div>
